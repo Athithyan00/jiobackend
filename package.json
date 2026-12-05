@@ -1,0 +1,22 @@
+{
+  "name": "srs-agencies-stock-management",
+  "version": "1.0.0",
+  "description": "SRS Agencies - Complete Offline Stock Management System",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev:server": "node --watch server.js",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix client run build",
+    "test": "node tests/api.test.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^18.0.10",
+    "express": "^4.21.2",
+    "mongodb": "^7.10.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

@@ -1,434 +1,184 @@
 const express = require('express');
 const router = express.Router();
-const { getDb, nowISO, logAudit, runInTransaction } = require('../db/database');
+const { getDb, nowISO, insertRecord, logAudit, runInTransaction } = require('../db/database');
 const { requireAuth, requirePermission } = require('../middleware/auth');
-const {
-  generateSupplierCode,
-  generateTransactionCode,
-  normalizeDateTime,
-  recalculateOwnerStock
-} = require('../utils/stockHelpers');
+const { generateSupplierCode, generateTransactionCode, normalizeDateTime, recalculateOwnerStock, recalculateSupplierStock } = require('../utils/stockHelpers');
 
-// List all suppliers with stock & financial summaries
-router.get('/suppliers', requireAuth, (req, res) => {
-  const db = getDb();
-  const { search, status } = req.query;
-  let sql = `
-    SELECT s.*,
-      COALESCE((SELECT SUM(available_stock) FROM supplier_stock_records WHERE supplier_id = s.id), 0) as total_stock,
-      COALESCE((SELECT SUM(ssr.available_stock) FROM supplier_stock_records ssr JOIN categories c ON ssr.category_id = c.id WHERE ssr.supplier_id = s.id AND c.name = 'JIO PHONE'), 0) as jio_phone_stock,
-      COALESCE((SELECT SUM(ssr.available_stock) FROM supplier_stock_records ssr JOIN categories c ON ssr.category_id = c.id WHERE ssr.supplier_id = s.id AND c.name = 'JIO EC'), 0) as jio_ec_stock,
-      COALESCE((SELECT SUM(ssr.available_stock) FROM supplier_stock_records ssr JOIN categories c ON ssr.category_id = c.id WHERE ssr.supplier_id = s.id AND c.name = 'JIO SIM'), 0) as jio_sim_stock,
-      COALESCE((SELECT SUM(total_amount) FROM supplier_stock_records WHERE supplier_id = s.id), 0) as total_amount,
-      COALESCE((SELECT SUM(paid_amount) FROM supplier_stock_records WHERE supplier_id = s.id), 0) as paid_amount,
-      COALESCE((SELECT SUM(pending_amount) FROM supplier_stock_records WHERE supplier_id = s.id), 0) as pending_amount,
-      COALESCE((SELECT MAX(updated_at) FROM supplier_stock_records WHERE supplier_id = s.id), s.updated_at) as last_updated_date
-    FROM suppliers s
-    WHERE 1=1
-  `;
-  const params = [];
-  if (status) {
-    sql += ' AND s.status = ?';
-    params.push(status);
-  }
-  if (search) {
-    sql += ' AND (s.name LIKE ? OR s.supplier_code LIKE ? OR s.mobile LIKE ? OR s.address LIKE ?)';
-    const q = `%${search}%`;
-    params.push(q, q, q, q);
-  }
-  sql += ' ORDER BY s.name ASC';
-  res.json(db.prepare(sql).all(...params));
+const sum = (rows, key) => rows.reduce((total, row) => total + Number(row[key] || 0), 0);
+const datesInRange = (date, from, to) => (!from || String(date).slice(0, 10) >= from) && (!to || String(date).slice(0, 10) <= to);
+const duplicateMessage = (error) => error.code === 11000 ? 'Supplier code already exists.' : error.message;
+
+router.get('/suppliers', requireAuth, async (req, res, next) => {
+  try {
+    const db = getDb(); const query = {};
+    if (req.query.status) query.status = req.query.status;
+    if (req.query.search) query.$or = ['name', 'supplier_code', 'mobile', 'address'].map((field) => ({ [field]: { $regex: String(req.query.search), $options: 'i' } }));
+    const [suppliers, stocks, categories] = await Promise.all([
+      db.collection('suppliers').find(query).sort({ name: 1 }).toArray(),
+      db.collection('supplier_stock_records').find({}).toArray(), db.collection('categories').find({}).toArray()
+    ]);
+    const catName = new Map(categories.map((category) => [category.id, category.name]));
+    res.json(suppliers.map((supplier) => {
+      const rows = stocks.filter((row) => row.supplier_id === supplier.id);
+      const stockFor = (name) => sum(rows.filter((row) => catName.get(row.category_id) === name), 'available_stock');
+      const latest = rows.map((row) => row.updated_at).sort().at(-1);
+      return { ...supplier, total_stock: sum(rows, 'available_stock'), jio_phone_stock: stockFor('JIO PHONE'), jio_ec_stock: stockFor('JIO EC'), jio_sim_stock: stockFor('JIO SIM'), total_amount: sum(rows, 'total_amount'), paid_amount: sum(rows, 'paid_amount'), pending_amount: sum(rows, 'pending_amount'), last_updated_date: latest || supplier.updated_at };
+    }));
+  } catch (error) { next(error); }
 });
 
-router.post('/suppliers', requirePermission('manage_suppliers'), (req, res) => {
-  const { supplier_code, name, mobile, address, remarks, status } = req.body || {};
-  if (!name) {
-    return res.status(400).json({ error: 'Supplier name is required.' });
-  }
-  const now = nowISO();
+router.post('/suppliers', requirePermission('manage_suppliers'), async (req, res) => {
   try {
-    const result = runInTransaction((db) => {
-      const code = supplier_code ? String(supplier_code).trim().toUpperCase() : generateSupplierCode(db);
-      const info = db.prepare(`
-        INSERT INTO suppliers (supplier_code, name, mobile, address, remarks, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        code,
-        String(name).trim(),
-        mobile || '',
-        address || '',
-        remarks || '',
-        status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
-        now,
-        now
-      );
-      logAudit(db, {
-        recordId: info.lastInsertRowid,
-        moduleName: 'Supplier Management',
-        fieldChanged: 'created_supplier',
-        previousValue: '',
-        newValue: `${code} - ${name}`,
-        adminUser: req.currentUser.username,
-        reason: 'Added new supplier'
-      });
-      return { id: info.lastInsertRowid, supplier_code: code };
+    const { supplier_code, name, mobile = '', address = '', remarks = '', status } = req.body || {};
+    if (!name) return res.status(400).json({ error: 'Supplier name is required.' });
+    const db = getDb(); const now = nowISO();
+    const id = await runInTransaction(async (database, session) => {
+      const code = supplier_code ? String(supplier_code).trim().toUpperCase() : await generateSupplierCode(database);
+      const supplierId = await insertRecord(database, 'suppliers', { supplier_code: code, name: String(name).trim(), mobile, address, remarks, status: status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE', created_at: now, updated_at: now }, session);
+      await logAudit(database, { recordId: supplierId, moduleName: 'Supplier Management', fieldChanged: 'created_supplier', previousValue: '', newValue: `${code} - ${name}`, adminUser: req.currentUser.username, reason: 'Added new supplier' }, session);
+      return { id: supplierId, supplier_code: code };
     });
-    res.status(201).json({ success: true, message: 'Supplier added successfully.', ...result });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
+    res.status(201).json({ success: true, message: 'Supplier added successfully.', ...id });
+  } catch (error) { res.status(400).json({ error: duplicateMessage(error) }); }
 });
 
-router.put('/suppliers/:id', requirePermission('manage_suppliers'), (req, res) => {
-  const id = Number(req.params.id);
-  const { supplier_code, name, mobile, address, remarks, status, reason } = req.body || {};
-  const now = nowISO();
+router.put('/suppliers/:id', requirePermission('manage_suppliers'), async (req, res) => {
   try {
-    runInTransaction((db) => {
-      const existing = db.prepare('SELECT * FROM suppliers WHERE id = ?').get(id);
+    const db = getDb(); const id = Number(req.params.id); const body = req.body || {};
+    await runInTransaction(async (database, session) => {
+      const collection = database.collection('suppliers'); const existing = await collection.findOne({ id }, { session });
       if (!existing) throw new Error('Supplier not found.');
-
       const updates = {
-        supplier_code: supplier_code !== undefined ? String(supplier_code).trim().toUpperCase() : existing.supplier_code,
-        name: name !== undefined ? String(name).trim() : existing.name,
-        mobile: mobile !== undefined ? String(mobile) : existing.mobile,
-        address: address !== undefined ? String(address) : existing.address,
-        remarks: remarks !== undefined ? String(remarks) : existing.remarks,
-        status: status !== undefined ? (status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE') : existing.status
+        supplier_code: body.supplier_code !== undefined ? String(body.supplier_code).trim().toUpperCase() : existing.supplier_code,
+        name: body.name !== undefined ? String(body.name).trim() : existing.name,
+        mobile: body.mobile !== undefined ? String(body.mobile) : existing.mobile,
+        address: body.address !== undefined ? String(body.address) : existing.address,
+        remarks: body.remarks !== undefined ? String(body.remarks) : existing.remarks,
+        status: body.status !== undefined ? (body.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE') : existing.status,
+        updated_at: nowISO()
       };
-
-      db.prepare(`
-        UPDATE suppliers
-        SET supplier_code = ?, name = ?, mobile = ?, address = ?, remarks = ?, status = ?, updated_at = ?
-        WHERE id = ?
-      `).run(updates.supplier_code, updates.name, updates.mobile, updates.address, updates.remarks, updates.status, now, id);
-
-      for (const field of Object.keys(updates)) {
-        if (String(updates[field]) !== String(existing[field])) {
-          logAudit(db, {
-            recordId: id,
-            moduleName: 'Supplier Management',
-            fieldChanged: field,
-            previousValue: existing[field],
-            newValue: updates[field],
-            adminUser: req.currentUser.username,
-            reason: reason || 'Manual supplier edit'
-          });
-        }
+      await collection.updateOne({ id }, { $set: updates }, { session });
+      for (const field of Object.keys(updates)) if (field !== 'updated_at' && String(updates[field]) !== String(existing[field])) {
+        await logAudit(database, { recordId: id, moduleName: 'Supplier Management', fieldChanged: field, previousValue: existing[field], newValue: updates[field], adminUser: req.currentUser.username, reason: body.reason || 'Manual supplier edit' }, session);
       }
     });
     res.json({ success: true, message: 'Supplier updated successfully.' });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
+  } catch (error) { res.status(400).json({ error: duplicateMessage(error) }); }
 });
 
-// Individual Supplier Details Page
-router.get('/suppliers/:id', requireAuth, (req, res) => {
-  const db = getDb();
-  const id = Number(req.params.id);
-  const { from, to, category_id, product_id } = req.query;
-
-  const supplier = db.prepare('SELECT * FROM suppliers WHERE id = ?').get(id);
-  if (!supplier) return res.status(404).json({ error: 'Supplier not found.' });
-
-  const stockRecords = db.prepare(`
-    SELECT ssr.*, p.name as product_name, p.product_code, p.unit, c.name as category_name
-    FROM supplier_stock_records ssr
-    JOIN products p ON ssr.product_id = p.id
-    JOIN categories c ON ssr.category_id = c.id
-    WHERE ssr.supplier_id = ?
-    ORDER BY c.id ASC, p.name ASC
-  `).all(id);
-
-  const summary = {
-    jio_phone_stock: stockRecords.filter((r) => r.category_name === 'JIO PHONE').reduce((s, r) => s + Number(r.available_stock), 0),
-    jio_ec_stock: stockRecords.filter((r) => r.category_name === 'JIO EC').reduce((s, r) => s + Number(r.available_stock), 0),
-    jio_sim_stock: stockRecords.filter((r) => r.category_name === 'JIO SIM').reduce((s, r) => s + Number(r.available_stock), 0),
-    total_stock: stockRecords.reduce((s, r) => s + Number(r.available_stock), 0),
-    total_amount: stockRecords.reduce((s, r) => s + Number(r.total_amount), 0),
-    paid_amount: stockRecords.reduce((s, r) => s + Number(r.paid_amount), 0),
-    pending_amount: stockRecords.reduce((s, r) => s + Number(r.pending_amount), 0)
-  };
-
-  let txSql = `
-    SELECT t.*, s.name as supplier_name, p.name as product_name, p.product_code, c.name as category_name
-    FROM stock_transactions t
-    LEFT JOIN suppliers s ON t.supplier_id = s.id
-    JOIN products p ON t.product_id = p.id
-    JOIN categories c ON t.category_id = c.id
-    WHERE t.supplier_id = ?
-  `;
-  const txParams = [id];
-  if (from) {
-    txSql += ' AND date(t.transaction_date) >= date(?)';
-    txParams.push(from);
-  }
-  if (to) {
-    txSql += ' AND date(t.transaction_date) <= date(?)';
-    txParams.push(to);
-  }
-  if (category_id) {
-    txSql += ' AND t.category_id = ?';
-    txParams.push(Number(category_id));
-  }
-  if (product_id) {
-    txSql += ' AND t.product_id = ?';
-    txParams.push(Number(product_id));
-  }
-  txSql += ' ORDER BY t.transaction_date DESC, t.id DESC';
-  const transactions = db.prepare(txSql).all(...txParams);
-
-  const payments = db.prepare(`
-    SELECT * FROM payments WHERE supplier_id = ? ORDER BY payment_date DESC, id DESC
-  `).all(id);
-
-  res.json({ supplier, summary, stockRecords, transactions, payments });
-});
-
-// Dedicated Supplier Stock Update Form
-router.post('/suppliers/:id/stock-update', requirePermission('manage_suppliers'), (req, res) => {
-  const supplierId = Number(req.params.id);
-  const {
-    category_id,
-    product_id,
-    transaction_type,
-    quantity,
-    amount,
-    paid_amount,
-    pending_amount,
-    transaction_date,
-    remarks
-  } = req.body || {};
-
-  const qty = Number(quantity);
-  const txType = transaction_type === 'SUPPLIER_STOCK_OUT' ? 'SUPPLIER_STOCK_OUT' : 'SUPPLIER_STOCK_IN';
-  if (!product_id || !qty || qty <= 0) {
-    return res.status(400).json({ error: 'Valid product and positive quantity are required.' });
-  }
-
-  const totalAmt = Number(amount || 0);
-  const paidAmt = Number(paid_amount || 0);
-  const pendingAmt = pending_amount !== undefined && pending_amount !== ''
-    ? Number(pending_amount)
-    : Math.max(0, totalAmt - paidAmt);
-
-  const now = nowISO();
-  const txDate = normalizeDateTime(transaction_date);
-
+router.get('/suppliers/:id', requireAuth, async (req, res, next) => {
   try {
-    const result = runInTransaction((db) => {
-      const supplier = db.prepare('SELECT * FROM suppliers WHERE id = ?').get(supplierId);
+    const db = getDb(); const id = Number(req.params.id);
+    const supplier = await db.collection('suppliers').findOne({ id });
+    if (!supplier) return res.status(404).json({ error: 'Supplier not found.' });
+    const [stockRecordsRaw, transactionsRaw, payments] = await Promise.all([
+      db.collection('supplier_stock_records').find({ supplier_id: id }).toArray(),
+      db.collection('stock_transactions').find({ supplier_id: id }).sort({ transaction_date: -1, id: -1 }).toArray(),
+      db.collection('payments').find({ supplier_id: id }).sort({ payment_date: -1, id: -1 }).toArray()
+    ]);
+    const [products, categories, suppliers] = await Promise.all([
+      db.collection('products').find({}).toArray(), db.collection('categories').find({}).toArray(), db.collection('suppliers').find({}).toArray()
+    ]);
+    const productMap = new Map(products.map((row) => [row.id, row])); const categoryMap = new Map(categories.map((row) => [row.id, row])); const supplierMap = new Map(suppliers.map((row) => [row.id, row]));
+    const stockRecords = stockRecordsRaw.map((record) => ({ ...record, product_name: productMap.get(record.product_id)?.name || '', product_code: productMap.get(record.product_id)?.product_code || '', unit: productMap.get(record.product_id)?.unit || '', category_name: categoryMap.get(record.category_id)?.name || '' }));
+    const summary = {
+      jio_phone_stock: sum(stockRecords.filter((r) => r.category_name === 'JIO PHONE'), 'available_stock'),
+      jio_ec_stock: sum(stockRecords.filter((r) => r.category_name === 'JIO EC'), 'available_stock'),
+      jio_sim_stock: sum(stockRecords.filter((r) => r.category_name === 'JIO SIM'), 'available_stock'),
+      total_stock: sum(stockRecords, 'available_stock'), total_amount: sum(stockRecords, 'total_amount'),
+      paid_amount: sum(stockRecords, 'paid_amount'), pending_amount: sum(stockRecords, 'pending_amount')
+    };
+    const { from, to, category_id, product_id } = req.query;
+    const transactions = transactionsRaw.filter((tx) => datesInRange(tx.transaction_date, from, to) && (!category_id || tx.category_id === Number(category_id)) && (!product_id || tx.product_id === Number(product_id))).map((tx) => ({ ...tx, supplier_name: supplierMap.get(tx.supplier_id)?.name || 'Owner Stock', product_name: productMap.get(tx.product_id)?.name || '', product_code: productMap.get(tx.product_id)?.product_code || '', category_name: categoryMap.get(tx.category_id)?.name || '' }));
+    res.json({ supplier, summary, stockRecords, transactions, payments });
+  } catch (error) { next(error); }
+});
+
+router.post('/suppliers/:id/stock-update', requirePermission('manage_suppliers'), async (req, res) => {
+  try {
+    const supplierId = Number(req.params.id); const body = req.body || {}; const qty = Number(body.quantity);
+    const type = body.transaction_type === 'SUPPLIER_STOCK_OUT' ? 'SUPPLIER_STOCK_OUT' : 'SUPPLIER_STOCK_IN';
+    if (!body.product_id || !Number.isInteger(qty) || qty <= 0) return res.status(400).json({ error: 'Valid product and positive quantity are required.' });
+    const amount = Number(body.amount || 0); const paid = Number(body.paid_amount || 0);
+    const pending = body.pending_amount !== undefined && body.pending_amount !== '' ? Number(body.pending_amount) : Math.max(0, amount - paid);
+    const db = getDb(); const now = nowISO(); const txDate = normalizeDateTime(body.transaction_date);
+    const result = await runInTransaction(async (database, session) => {
+      const supplier = await database.collection('suppliers').findOne({ id: supplierId }, { session });
       if (!supplier) throw new Error('Supplier not found.');
-      const product = db.prepare('SELECT * FROM products WHERE id = ?').get(Number(product_id));
+      const product = await database.collection('products').findOne({ id: Number(body.product_id) }, { session });
       if (!product) throw new Error('Product not found.');
-      const catId = category_id ? Number(category_id) : product.category_id;
-
-      let ssr = db.prepare('SELECT * FROM supplier_stock_records WHERE supplier_id = ? AND product_id = ?').get(supplierId, product.id);
-      if (!ssr) {
-        const defThresh = Number(db.prepare("SELECT value FROM app_settings WHERE key = 'default_supplier_threshold'").get()?.value || 5);
-        db.prepare(`
-          INSERT INTO supplier_stock_records (
-            supplier_id, product_id, category_id, opening_stock, stock_in, stock_out, reversals,
-            available_stock, low_stock_threshold, total_amount, paid_amount, pending_amount, remarks, created_at, updated_at
-          ) VALUES (?, ?, ?, 0, 0, 0, 0, 0, ?, 0, 0, 0, '', ?, ?)
-        `).run(supplierId, product.id, catId, defThresh, now, now);
-        ssr = db.prepare('SELECT * FROM supplier_stock_records WHERE supplier_id = ? AND product_id = ?').get(supplierId, product.id);
+      const categoryId = body.category_id ? Number(body.category_id) : product.category_id;
+      const stockCollection = database.collection('supplier_stock_records');
+      let stock = await stockCollection.findOne({ supplier_id: supplierId, product_id: product.id }, { session });
+      if (!stock) {
+        const setting = await database.collection('app_settings').findOne({ key: 'default_supplier_threshold' }, { session });
+        const id = await insertRecord(database, 'supplier_stock_records', {
+          supplier_id: supplierId, product_id: product.id, category_id: categoryId,
+          opening_stock: 0, stock_in: 0, stock_out: 0, reversals: 0, available_stock: 0,
+          low_stock_threshold: Number(setting?.value || 5), total_amount: 0, paid_amount: 0,
+          pending_amount: 0, remarks: '', created_at: now, updated_at: now
+        }, session);
+        stock = await stockCollection.findOne({ id }, { session });
       }
-
-      const prevStock = Number(ssr.available_stock);
-      const newStockIn = txType === 'SUPPLIER_STOCK_IN' ? Number(ssr.stock_in) + qty : Number(ssr.stock_in);
-      const newStockOut = txType === 'SUPPLIER_STOCK_OUT' ? Number(ssr.stock_out) + qty : Number(ssr.stock_out);
-      const newAvailable = Number(ssr.opening_stock) + newStockIn - newStockOut + Number(ssr.reversals || 0);
-
-      if (newAvailable < 0) {
-        throw new Error(`Insufficient Supplier Stock. Available: ${prevStock}, Requested OUT: ${qty}.`);
+      const owner = await database.collection('owner_stock_records').findOne({ product_id: product.id }, { session });
+      if (type === 'SUPPLIER_STOCK_IN' && Number(owner?.available_stock || 0) < qty) {
+        throw new Error(`Insufficient Owner Stock. Available: ${owner?.available_stock || 0}, Requested for Supplier: ${qty}.`);
       }
-
-      // Automatically check & reduce Owner Stock on SUPPLIER_STOCK_IN
-      let ownerRec = db.prepare('SELECT * FROM owner_stock_records WHERE product_id = ?').get(product.id);
-      if (txType === 'SUPPLIER_STOCK_IN') {
-        if (!ownerRec || Number(ownerRec.available_stock) < qty) {
-          throw new Error(`Insufficient Owner Stock. Available: ${ownerRec ? ownerRec.available_stock : 0}, Requested for Supplier: ${qty}.`);
-        }
-      }
-
-      const newTotalAmount = Number(ssr.total_amount) + totalAmt;
-      const newPaidAmount = Number(ssr.paid_amount) + paidAmt;
-      const newPendingAmount = Number(ssr.pending_amount) + pendingAmt;
-
-      const txCode = generateTransactionCode(db);
-      const txInfo = db.prepare(`
-        INSERT INTO stock_transactions (
-          transaction_code, transaction_date, supplier_id, product_id, category_id,
-          transaction_type, quantity, amount, paid_amount, pending_amount,
-          invoice_ref, reason, description, remarks, status, created_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, 'ACTIVE', ?, ?, ?)
-      `).run(
-        txCode,
-        txDate,
-        supplierId,
-        product.id,
-        catId,
-        txType,
-        qty,
-        totalAmt,
-        paidAmt,
-        pendingAmt,
-        txType === 'SUPPLIER_STOCK_IN' ? 'Supplier Stock IN' : 'Supplier Stock OUT',
-        `Supplier: ${supplier.name}`,
-        remarks || '',
-        req.currentUser.username,
-        now,
-        now
-      );
-
-      db.prepare(`
-        INSERT INTO stock_transaction_items (transaction_id, product_id, category_id, quantity, unit_price, total_price, remarks)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(txInfo.lastInsertRowid, product.id, catId, qty, qty > 0 ? totalAmt / qty : 0, totalAmt, remarks || '');
-
-      db.prepare(`
-        UPDATE supplier_stock_records
-        SET stock_in = ?, stock_out = ?, available_stock = ?,
-            total_amount = ?, paid_amount = ?, pending_amount = ?, updated_at = ?
-        WHERE id = ?
-      `).run(newStockIn, newStockOut, newAvailable, newTotalAmount, newPaidAmount, newPendingAmount, now, ssr.id);
-
-      db.prepare(`
-        INSERT INTO supplier_stock_history (
-          supplier_id, product_id, category_id, transaction_id, transaction_type,
-          quantity, previous_stock, new_stock, amount, paid_amount, pending_amount, transaction_date, remarks, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        supplierId,
-        product.id,
-        catId,
-        txInfo.lastInsertRowid,
-        txType,
-        qty,
-        prevStock,
-        newAvailable,
-        totalAmt,
-        paidAmt,
-        pendingAmt,
-        txDate,
-        remarks || '',
-        now
-      );
-
-      if (totalAmt > 0 || paidAmt > 0) {
-        db.prepare(`
-          INSERT INTO payments (supplier_id, transaction_id, payment_date, total_amount, paid_amount, pending_amount, payment_mode, remarks, created_by, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, 'CASH', ?, ?, ?, ?)
-        `).run(supplierId, txInfo.lastInsertRowid, txDate, totalAmt, paidAmt, pendingAmt, remarks || '', req.currentUser.username, now, now);
-      }
-
-      // Recalculate Owner Stock so SUPPLIER_STOCK_IN automatically reduces Owner Stock
-      const updatedOwner = txType === 'SUPPLIER_STOCK_IN' ? recalculateOwnerStock(db, product.id, now) : ownerRec;
-
-      logAudit(db, {
-        recordId: txInfo.lastInsertRowid,
-        moduleName: 'Supplier Stock Update',
-        fieldChanged: txType,
-        previousValue: `Supplier Stock: ${prevStock}, Pending: ${ssr.pending_amount}`,
-        newValue: `Supplier Stock: ${newAvailable}, Pending: ${newPendingAmount}, Owner Stock: ${updatedOwner ? updatedOwner.available_stock : 0}`,
-        adminUser: req.currentUser.username,
-        reason: remarks || `${txType} (${txCode})`
-      });
-
-      return {
-        transaction_id: txInfo.lastInsertRowid,
-        transaction_code: txCode,
-        available_stock: newAvailable,
-        owner_available_stock: updatedOwner ? updatedOwner.available_stock : 0,
-        total_amount: newTotalAmount,
-        paid_amount: newPaidAmount,
-        pending_amount: newPendingAmount
-      };
+      const nextIn = Number(stock.stock_in || 0) + (type === 'SUPPLIER_STOCK_IN' ? qty : 0);
+      const nextOut = Number(stock.stock_out || 0) + (type === 'SUPPLIER_STOCK_OUT' ? qty : 0);
+      const available = Number(stock.opening_stock || 0) + nextIn - nextOut + Number(stock.reversals || 0);
+      if (available < 0) throw new Error(`Insufficient Supplier Stock. Available: ${stock.available_stock}, Requested OUT: ${qty}.`);
+      const txCode = await generateTransactionCode(database);
+      const txId = await insertRecord(database, 'stock_transactions', {
+        transaction_code: txCode, transaction_date: txDate, supplier_id: supplierId,
+        product_id: product.id, category_id: categoryId, transaction_type: type,
+        quantity: qty, amount, paid_amount: paid, pending_amount: pending, invoice_ref: '',
+        reason: type === 'SUPPLIER_STOCK_IN' ? 'Supplier Stock IN' : 'Supplier Stock OUT',
+        description: `Supplier: ${supplier.name}`, remarks: body.remarks || '', status: 'ACTIVE',
+        reversed_transaction_id: null, created_by: req.currentUser.username, created_at: now, updated_at: now
+      }, session);
+      await insertRecord(database, 'stock_transaction_items', { transaction_id: txId, product_id: product.id, category_id: categoryId, quantity: qty, unit_price: qty ? amount / qty : 0, total_price: amount, remarks: body.remarks || '' }, session);
+      await stockCollection.updateOne({ id: stock.id }, { $set: {
+        stock_in: nextIn, stock_out: nextOut, available_stock: available,
+        total_amount: Number(stock.total_amount || 0) + amount,
+        paid_amount: Number(stock.paid_amount || 0) + paid,
+        pending_amount: Number(stock.pending_amount || 0) + pending, updated_at: now
+      } }, { session });
+      await insertRecord(database, 'supplier_stock_history', {
+        supplier_id: supplierId, product_id: product.id, category_id: categoryId,
+        transaction_id: txId, transaction_type: type, quantity: qty,
+        previous_stock: Number(stock.available_stock || 0), new_stock: available,
+        amount, paid_amount: paid, pending_amount: pending, transaction_date: txDate,
+        remarks: body.remarks || '', created_at: now
+      }, session);
+      if (amount > 0 || paid > 0) await insertRecord(database, 'payments', {
+        supplier_id: supplierId, transaction_id: txId, payment_date: txDate,
+        total_amount: amount, paid_amount: paid, pending_amount: pending,
+        payment_mode: 'CASH', remarks: body.remarks || '', created_by: req.currentUser.username,
+        created_at: now, updated_at: now
+      }, session);
+      const ownerUpdated = type === 'SUPPLIER_STOCK_IN' ? await recalculateOwnerStock(database, product.id, now, session) : owner;
+      await logAudit(database, { recordId: txId, moduleName: 'Supplier Stock Update', fieldChanged: type, previousValue: `Supplier Stock: ${stock.available_stock}, Pending: ${stock.pending_amount}`, newValue: `Supplier Stock: ${available}, Pending: ${Number(stock.pending_amount || 0) + pending}, Owner Stock: ${ownerUpdated?.available_stock || 0}`, adminUser: req.currentUser.username, reason: body.remarks || `${type} (${txCode})` }, session);
+      return { transaction_id: txId, transaction_code: txCode, available_stock: available, owner_available_stock: ownerUpdated?.available_stock || 0,
+        total_amount: Number(stock.total_amount || 0) + amount, paid_amount: Number(stock.paid_amount || 0) + paid, pending_amount: Number(stock.pending_amount || 0) + pending };
     });
-
     res.status(201).json({ success: true, message: 'Supplier stock & financial summary updated successfully.', ...result });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
+  } catch (error) { res.status(400).json({ error: error.message }); }
 });
 
-// Manual Edit of Supplier Stock & Financial Record (Controlled Overrides + Audit Log)
-router.put('/supplier-stock/:id', requirePermission('manage_suppliers'), (req, res) => {
-  const id = Number(req.params.id);
-  const {
-    opening_stock,
-    stock_in,
-    stock_out,
-    available_stock,
-    low_stock_threshold,
-    total_amount,
-    paid_amount,
-    pending_amount,
-    remarks,
-    reason
-  } = req.body || {};
-  const now = nowISO();
-
+router.put('/supplier-stock/:id', requirePermission('manage_suppliers'), async (req, res) => {
   try {
-    runInTransaction((db) => {
-      const existing = db.prepare('SELECT * FROM supplier_stock_records WHERE id = ?').get(id);
-      if (!existing) throw new Error('Supplier stock record not found.');
-
-      const newOpening = opening_stock !== undefined ? Number(opening_stock) : existing.opening_stock;
-      const newIn = stock_in !== undefined ? Number(stock_in) : existing.stock_in;
-      const newOut = stock_out !== undefined ? Number(stock_out) : existing.stock_out;
-      const calcAvail = newOpening + newIn - newOut + Number(existing.reversals || 0);
-      const newAvail = available_stock !== undefined ? Number(available_stock) : calcAvail;
-      const newThresh = low_stock_threshold !== undefined ? Number(low_stock_threshold) : existing.low_stock_threshold;
-
-      const newTotal = total_amount !== undefined ? Number(total_amount) : existing.total_amount;
-      const newPaid = paid_amount !== undefined ? Number(paid_amount) : existing.paid_amount;
-      const newPending = pending_amount !== undefined ? Number(pending_amount) : Math.max(0, newTotal - newPaid);
-      const newRemarks = remarks !== undefined ? String(remarks) : existing.remarks;
-
-      if (newAvail < 0 || newOpening < 0 || newIn < 0 || newOut < 0) {
-        throw new Error('Negative stock is not allowed.');
-      }
-
-      db.prepare(`
-        UPDATE supplier_stock_records
-        SET opening_stock = ?, stock_in = ?, stock_out = ?, available_stock = ?, low_stock_threshold = ?,
-            total_amount = ?, paid_amount = ?, pending_amount = ?, remarks = ?, updated_at = ?
-        WHERE id = ?
-      `).run(newOpening, newIn, newOut, newAvail, newThresh, newTotal, newPaid, newPending, newRemarks, now, id);
-
-      const tracked = {
-        opening_stock: newOpening,
-        stock_in: newIn,
-        stock_out: newOut,
-        available_stock: newAvail,
-        low_stock_threshold: newThresh,
-        total_amount: newTotal,
-        paid_amount: newPaid,
-        pending_amount: newPending,
-        remarks: newRemarks
-      };
-
-      for (const [field, val] of Object.entries(tracked)) {
-        if (String(val) !== String(existing[field])) {
-          logAudit(db, {
-            recordId: id,
-            moduleName: 'Supplier Stock',
-            fieldChanged: field,
-            previousValue: existing[field],
-            newValue: val,
-            adminUser: req.currentUser.username,
-            reason: reason || 'Manual supplier stock/financial edit'
-          });
-        }
-      }
-    });
+    const db = getDb(); const id = Number(req.params.id); const body = req.body || {}; const collection = db.collection('supplier_stock_records');
+    const existing = await collection.findOne({ id }); if (!existing) return res.status(404).json({ error: 'Supplier stock record not found.' });
+    const updates = {};
+    for (const field of ['opening_stock', 'stock_in', 'stock_out', 'available_stock', 'low_stock_threshold', 'total_amount', 'paid_amount', 'pending_amount', 'remarks']) if (body[field] !== undefined) updates[field] = ['remarks'].includes(field) ? String(body[field]) : Number(body[field]);
+    if (body.available_stock === undefined) updates.available_stock = Number(updates.opening_stock ?? existing.opening_stock) + Number(updates.stock_in ?? existing.stock_in) - Number(updates.stock_out ?? existing.stock_out) + Number(existing.reversals || 0);
+    if (updates.pending_amount === undefined) updates.pending_amount = Math.max(0, Number(updates.total_amount ?? existing.total_amount) - Number(updates.paid_amount ?? existing.paid_amount));
+    if ([updates.available_stock, updates.opening_stock, updates.stock_in, updates.stock_out].some((value) => value !== undefined && value < 0)) return res.status(400).json({ error: 'Negative stock is not allowed.' });
+    updates.updated_at = nowISO(); await collection.updateOne({ id }, { $set: updates });
+    for (const [field, value] of Object.entries(updates)) if (field !== 'updated_at' && value !== existing[field]) await logAudit(db, { recordId: id, moduleName: 'Supplier Stock', fieldChanged: field, previousValue: existing[field], newValue: value, adminUser: req.currentUser.username, reason: body.reason || 'Manual supplier stock/financial edit' });
     res.json({ success: true, message: 'Supplier stock record updated successfully.' });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
+  } catch (error) { res.status(400).json({ error: error.message }); }
 });
 
 module.exports = router;

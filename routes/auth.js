@@ -1,143 +1,94 @@
 const express = require('express');
 const router = express.Router();
-const { getDb, hashPassword, nowISO, logAudit, runInTransaction } = require('../db/database');
+const { getDb, hashPassword, nowISO, logAudit, insertRecord, runInTransaction } = require('../db/database');
 const { createSessionToken, removeSessionToken, requireAuth, requireAdmin } = require('../middleware/auth');
 
-router.post('/login', (req, res) => {
-  const { username, password } = req.body || {};
-  if (!username || !password) {
-    return res.status(400).json({ error: 'Username and password are required.' });
-  }
-  const db = getDb();
-  const user = db.prepare('SELECT * FROM users WHERE username = ? AND is_active = 1').get(String(username).trim());
-  if (!user || user.password_hash !== hashPassword(password)) {
-    return res.status(401).json({ error: 'Invalid username or password.' });
-  }
-  const token = createSessionToken(user);
-  let permissions = {};
+router.post('/login', async (req, res, next) => {
   try {
-    permissions = JSON.parse(user.permissions || '{}');
-  } catch (_) {
-    permissions = {};
-  }
-  res.json({
-    token,
-    user: {
-      id: user.id,
-      username: user.username,
-      full_name: user.full_name,
-      role: user.role,
-      permissions
-    }
-  });
+    const { username, password } = req.body || {};
+    if (!username || !password) return res.status(400).json({ error: 'Username and password are required.' });
+    const user = await getDb().collection('users').findOne({ username: String(username).trim(), is_active: 1 });
+    if (!user || user.password_hash !== hashPassword(password)) return res.status(401).json({ error: 'Invalid username or password.' });
+    const token = await createSessionToken(user);
+    res.json({ token, user: { id: user.id, username: user.username, full_name: user.full_name, role: user.role, permissions: user.permissions || {} } });
+  } catch (error) { next(error); }
 });
 
-router.post('/logout', (req, res) => {
-  const token = req.headers['x-auth-token'];
-  if (token) removeSessionToken(token);
-  res.json({ success: true });
+router.post('/logout', async (req, res, next) => {
+  try { await removeSessionToken(req.headers['x-auth-token']); res.json({ success: true }); }
+  catch (error) { next(error); }
 });
 
-router.get('/me', requireAuth, (req, res) => {
-  res.json({ user: req.currentUser });
-});
+router.get('/me', requireAuth, (req, res) => res.json({ user: req.currentUser }));
 
-router.get('/users', requireAdmin, (req, res) => {
-  const db = getDb();
-  const rows = db.prepare('SELECT id, username, full_name, role, permissions, is_active, created_at, updated_at FROM users ORDER BY id ASC').all();
-  res.json(rows.map((u) => ({
-    ...u,
-    permissions: JSON.parse(u.permissions || '{}')
-  })));
-});
-
-router.post('/users', requireAdmin, (req, res) => {
-  const { username, password, full_name, role, permissions } = req.body || {};
-  if (!username || !password || !full_name) {
-    return res.status(400).json({ error: 'Username, password, and full name are required.' });
-  }
-  const normalizedRole = role === 'ADMIN' ? 'ADMIN' : 'STAFF';
-  const now = nowISO();
+router.get('/users', requireAdmin, async (req, res, next) => {
   try {
-    const result = runInTransaction((db) => {
-      const info = db.prepare(`
-        INSERT INTO users (username, password_hash, full_name, role, permissions, is_active, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-      `).run(
-        String(username).trim(),
-        hashPassword(password),
-        String(full_name).trim(),
-        normalizedRole,
-        JSON.stringify(permissions || {}),
-        now,
-        now
-      );
-      logAudit(db, {
-        recordId: info.lastInsertRowid,
-        moduleName: 'Users & Permissions',
-        fieldChanged: 'created_user',
-        previousValue: '',
-        newValue: `${username} (${normalizedRole})`,
-        adminUser: req.currentUser.username,
-        reason: 'Created new user'
-      });
-      return info.lastInsertRowid;
+    const rows = await getDb().collection('users').find({}, {
+      projection: { _id: 0, id: 1, username: 1, full_name: 1, role: 1, permissions: 1, is_active: 1, created_at: 1, updated_at: 1 }
+    }).sort({ id: 1 }).toArray();
+    res.json(rows);
+  } catch (error) { next(error); }
+});
+
+router.post('/users', requireAdmin, async (req, res, next) => {
+  try {
+    const { username, password, full_name, role, permissions } = req.body || {};
+    if (!username || !password || !full_name) return res.status(400).json({ error: 'Username, password, and full name are required.' });
+    const normalizedRole = role === 'ADMIN' ? 'ADMIN' : 'STAFF';
+    const now = nowISO();
+    const id = await runInTransaction(async (db, session) => {
+      const newId = await insertRecord(db, 'users', {
+        username: String(username).trim(), password_hash: hashPassword(password),
+        full_name: String(full_name).trim(), role: normalizedRole,
+        permissions: permissions || {}, is_active: 1, created_at: now, updated_at: now
+      }, session);
+      await logAudit(db, {
+        recordId: newId, moduleName: 'Users & Permissions', fieldChanged: 'created_user',
+        previousValue: '', newValue: `${username} (${normalizedRole})`,
+        adminUser: req.currentUser.username, reason: 'Created new user'
+      }, session);
+      return newId;
     });
-    res.status(201).json({ id: result, message: 'User created successfully.' });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
+    res.status(201).json({ id, message: 'User created successfully.' });
+  } catch (error) { res.status(400).json({ error: error.message }); }
 });
 
-router.put('/users/:id/permissions', requireAdmin, (req, res) => {
-  const userId = Number(req.params.id);
-  const { permissions, full_name, role, is_active, password, reason } = req.body || {};
-  const now = nowISO();
-
+router.put('/users/:id/permissions', requireAdmin, async (req, res, next) => {
   try {
-    runInTransaction((db) => {
-      const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+    const userId = Number(req.params.id);
+    const { permissions, full_name, role, is_active, password, reason } = req.body || {};
+    const now = nowISO();
+    await runInTransaction(async (db, session) => {
+      const users = db.collection('users');
+      const existing = await users.findOne({ id: userId }, { session });
       if (!existing) throw new Error('User not found.');
-
-      const newPerms = permissions !== undefined ? JSON.stringify(permissions) : existing.permissions;
-      const newFullName = full_name !== undefined ? String(full_name).trim() : existing.full_name;
-      const newRole = role !== undefined ? (role === 'ADMIN' ? 'ADMIN' : 'STAFF') : existing.role;
-      const newActive = is_active !== undefined ? (is_active ? 1 : 0) : existing.is_active;
-      const newPassHash = password ? hashPassword(password) : existing.password_hash;
-
-      db.prepare(`
-        UPDATE users
-        SET full_name = ?, role = ?, permissions = ?, is_active = ?, password_hash = ?, updated_at = ?
-        WHERE id = ?
-      `).run(newFullName, newRole, newPerms, newActive, newPassHash, now, userId);
-
-      if (newPerms !== existing.permissions) {
-        logAudit(db, {
-          recordId: userId,
-          moduleName: 'Admin & Staff Permissions',
-          fieldChanged: 'permissions',
-          previousValue: existing.permissions,
-          newValue: newPerms,
-          adminUser: req.currentUser.username,
-          reason: reason || 'Updated user permissions'
-        });
+      const nextPermissions = permissions !== undefined ? permissions : (existing.permissions || {});
+      const nextName = full_name !== undefined ? String(full_name).trim() : existing.full_name;
+      const nextRole = role !== undefined ? (role === 'ADMIN' ? 'ADMIN' : 'STAFF') : existing.role;
+      const nextActive = is_active !== undefined ? (is_active ? 1 : 0) : existing.is_active;
+      const update = {
+        full_name: nextName, role: nextRole, permissions: nextPermissions,
+        is_active: nextActive, updated_at: now
+      };
+      if (password) update.password_hash = hashPassword(password);
+      await users.updateOne({ id: userId }, { $set: update }, { session });
+      if (JSON.stringify(nextPermissions) !== JSON.stringify(existing.permissions || {})) {
+        await logAudit(db, {
+          recordId: userId, moduleName: 'Admin & Staff Permissions', fieldChanged: 'permissions',
+          previousValue: JSON.stringify(existing.permissions || {}), newValue: JSON.stringify(nextPermissions),
+          adminUser: req.currentUser.username, reason: reason || 'Updated user permissions'
+        }, session);
       }
-      if (newRole !== existing.role) {
-        logAudit(db, {
-          recordId: userId,
-          moduleName: 'Admin & Staff Permissions',
-          fieldChanged: 'role',
-          previousValue: existing.role,
-          newValue: newRole,
-          adminUser: req.currentUser.username,
-          reason: reason || 'Updated user role'
-        });
+      if (nextRole !== existing.role) {
+        await logAudit(db, {
+          recordId: userId, moduleName: 'Admin & Staff Permissions', fieldChanged: 'role',
+          previousValue: existing.role, newValue: nextRole,
+          adminUser: req.currentUser.username, reason: reason || 'Updated user role'
+        }, session);
       }
     });
     res.json({ success: true, message: 'User permissions updated.' });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
+  } catch (error) { res.status(400).json({ error: error.message }); }
 });
 
 module.exports = router;

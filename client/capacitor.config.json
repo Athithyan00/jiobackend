@@ -1,0 +1,10 @@
+{
+  "appId": "com.srsagencies.stock",
+  "appName": "SRS Agencies",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  }
+}

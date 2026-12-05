@@ -1,22 +1,19 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const http = require('node:http');
 
-// Use isolated test DB
-const TEST_DB = path.join(__dirname, 'test_srs.db');
-if (fs.existsSync(TEST_DB)) fs.unlinkSync(TEST_DB);
-process.env.SRS_DB_PATH = TEST_DB;
+require('dotenv').config();
+process.env.MONGODB_DB = `srs_agencies_test_${process.pid}`;
 
 const app = require('../server');
-const { resetDbConnection } = require('../db/database');
+const { connectDb, getDb, resetDbConnection } = require('../db/database');
 
 let server;
 let baseUrl;
 let adminToken;
 let staffToken;
 let staffId;
+let testDb;
 
 async function req(method, urlPath, body, token = adminToken) {
   const res = await fetch(`${baseUrl}${urlPath}`, {
@@ -32,6 +29,8 @@ async function req(method, urlPath, body, token = adminToken) {
 }
 
 test.before(async () => {
+  await connectDb();
+  testDb = getDb();
   await new Promise((resolve) => {
     server = http.createServer(app);
     server.listen(0, '127.0.0.1', () => {
@@ -44,16 +43,15 @@ test.before(async () => {
 
 test.after(async () => {
   await new Promise((resolve) => server.close(resolve));
-  resetDbConnection();
-  for (const ext of ['', '-wal', '-shm']) {
-    if (fs.existsSync(TEST_DB + ext)) fs.unlinkSync(TEST_DB + ext);
-  }
+  await testDb.dropDatabase();
+  await resetDbConnection();
 });
 
 test('1. Health & Auth (Admin & Staff default read-only)', async () => {
   const health = await req('GET', '/api/health', undefined, null);
   assert.equal(health.status, 200);
-  assert.equal(health.data.offline, true);
+  assert.equal(health.data.offline, false);
+  assert.equal(health.data.database, 'mongodb');
 
   const adminLogin = await req('POST', '/api/auth/login', { username: 'admin', password: 'admin123' }, null);
   assert.equal(adminLogin.status, 200);

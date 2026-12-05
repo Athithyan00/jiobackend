@@ -3,7 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('node:path');
 const fs = require('node:fs');
-const { getDb } = require('./db/database');
+const { connectDb } = require('./db/database');
 const { attachUser } = require('./middleware/auth');
 
 const authRoutes = require('./routes/auth');
@@ -28,14 +28,12 @@ app.use(cors({
   }
 }));
 app.use(express.json({ limit: '25mb' }));
+app.use((req, res, next) => connectDb().then(() => next()).catch(next));
 app.use(attachUser);
 
-// Initialize DB on startup
-getDb();
-
-// Health check (offline-safe)
+// Health check
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', app: 'SRS Agencies Stock Management', offline: true });
+  res.json({ status: 'ok', app: 'SRS Agencies Stock Management', offline: false, database: 'mongodb' });
 });
 
 app.use('/api/auth', authRoutes);
@@ -44,7 +42,7 @@ app.use('/api', supplierRoutes);
 app.use('/api', transactionRoutes);
 app.use('/api', reportRoutes);
 
-// Serve built React frontend in production / offline mode
+// Serve a local frontend build when one is present.
 const clientDist = path.join(__dirname, 'client', 'dist');
 if (fs.existsSync(clientDist)) {
   app.use(express.static(clientDist));
@@ -55,8 +53,13 @@ if (fs.existsSync(clientDist)) {
 }
 
 if (require.main === module) {
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`SRS Agencies Offline Stock Management Server running at http://localhost:${PORT}`);
+  connectDb().then(() => {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`SRS Agencies Stock Management Server running at http://localhost:${PORT}`);
+    });
+  }).catch((error) => {
+    console.error('MongoDB startup failed:', error.message);
+    process.exitCode = 1;
   });
 }
 
